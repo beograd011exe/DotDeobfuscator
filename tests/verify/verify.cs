@@ -1,0 +1,180 @@
+// verify <original> <output of --no-rename>
+// Walks both versions of every method in lockstep. Constants are tracked, unknown branches fork, and each
+// instruction with an effect must match in opcode, operand, constant inputs and enclosing exception blocks.
+using System.Collections.Concurrent;
+using dnlib.DotNet;
+using dnlib.DotNet.Emit;
+
+const int Limit = 200_000;
+var a = Methods(args[0]);
+var b = Methods(args[1]);
+var problems = new ConcurrentBag<string>();
+int same = 0, capped = 0;
+Parallel.ForEach(a, pair => {
+    if (!b.TryGetValue(pair.Key, out var other)) { problems.Add($"missing: {pair.Key}"); return; }
+    string? r;
+    try { r = Compare(new Side(pair.Value), new Side(other)); } catch (Exception e) { r = e.GetType().Name + " " + e.Message; }
+    if (r == null) Interlocked.Increment(ref same);
+    else if (r == "limit") { Interlocked.Increment(ref capped); Console.WriteLine($"undecided: {pair.Key}"); }
+    else problems.Add($"{pair.Key}: {r}");
+});
+foreach (var p in problems.Take(15)) Console.WriteLine(p);
+Console.WriteLine($"{a.Count} methods: {same} equivalent, {problems.Count} different, {capped} undecided (state limit)");
+return problems.IsEmpty && capped == 0 ? 0 : 1;
+
+static Dictionary<string, MethodDef> Methods(string path) {
+    var all = new Dictionary<string, MethodDef>();
+    foreach (var t in ModuleDefMD.Load(File.ReadAllBytes(path)).GetTypes().Where(t => t.FullName != "DotfuscatorAttribute"))
+        for (int i = 0; i < t.Methods.Count; i++)
+            if (t.Methods[i].HasBody) all[$"{t.FullName} #{i} {t.Methods[i].Name}"] = t.Methods[i];
+    return all;
+}
+
+static string? Compare(Side x, Side y) {
+    var seen = new HashSet<(string, string)>();
+    var work = new Stack<(State, State)>();
+    void Push(State s, State t) { if (seen.Add((s.Id(), t.Id()))) work.Push((s, t)); }
+    Push(new State(0, new int?[x.Locals], []), new State(0, new int?[y.Locals], []));
+    var hx = x.Body.ExceptionHandlers; var hy = y.Body.ExceptionHandlers;
+    void Handlers() {
+        // Handlers whose try block became live pair up in order.
+        var lx = hx.Where(h => x.Live.Overlaps(x.Range(h))).ToList(); var ly = hy.Where(h => y.Live.Overlaps(y.Range(h))).ToList();
+        if (lx.Count != ly.Count) throw new Exception($"handler count {lx.Count} vs {ly.Count}");
+        for (int i = 0; i < lx.Count; i++) {
+            var (p, q) = (lx[i], ly[i]);
+            if (p.HandlerType != q.HandlerType || p.CatchType?.FullName != q.CatchType?.FullName) throw new Exception("handler kind");
+            int?[] stack = p.IsCatch || p.IsFilter ? [null] : [];
+            Push(new State(x.At[p.HandlerStart], new int?[x.Locals], stack), new State(y.At[q.HandlerStart], new int?[y.Locals], stack));
+            if (p.IsFilter) Push(new State(x.At[p.FilterStart], new int?[x.Locals], stack), new State(y.At[q.FilterStart], new int?[y.Locals], stack));
+        }
+    }
+    while (true) {
+        while (work.TryPop(out var pair)) {
+            if (seen.Count > Limit) return "limit";
+            var s = x.Advance(pair.Item1); var t = y.Advance(pair.Item2);
+            if (s == null || t == null) { if (s == null && t == null) continue; return "one side loops forever"; }
+            var (i, j) = (x.Code[s.Pc], y.Code[t.Pc]);
+            string where = $"at {i} / {j}";
+            if (Side.Kind(i) != Side.Kind(j) || Side.Text(i) != Side.Text(j)) return "instruction " + where;
+            if (x.Blocks(s.Pc) != y.Blocks(t.Pc)) return "exception blocks " + where;
+            if (s.Stack.Length != t.Stack.Length) return "stack depth " + where;
+            if (!s.Stack.SequenceEqual(t.Stack)) return "constant inputs " + where;
+            var ns = x.Step(s); var nt = y.Step(t);
+            if (ns.Count != nt.Count) return "successors " + where;
+            for (int k = 0; k < ns.Count; k++) Push(ns[k], nt[k]);
+        }
+        int before = seen.Count;
+        Handlers();
+        if (seen.Count == before) return null;
+    }
+}
+
+record State(int Pc, int?[] Locals, int?[] Stack) {
+    public string Id() => Pc + "|" + string.Join(",", Locals) + "|" + string.Join(",", Stack);
+}
+
+sealed class Side {
+    public readonly CilBody Body;
+    public readonly IList<Instruction> Code;
+    public readonly Dictionary<Instruction, int> At = [];
+    public readonly HashSet<int> Live = [];
+    public readonly int Locals;
+    readonly bool returnsValue, hasFinally;
+    readonly HashSet<int> observedLocals = [];
+
+    public Side(MethodDef m) {
+        Body = m.Body;
+        Body.SimplifyBranches();
+        Code = Body.Instructions;
+        DropUnusedLoads();
+        Locals = Body.Variables.Count;
+        returnsValue = m.MethodSig.RetType.ElementType != ElementType.Void;
+        hasFinally = Body.ExceptionHandlers.Any(h => h.IsFinally);
+        for (int i = 0; i < Code.Count; i++) {
+            At[Code[i]] = i;
+            // Address-taken locals can change behind our back.
+            if (Code[i].OpCode.Code is dnlib.DotNet.Emit.Code.Ldloca or dnlib.DotNet.Emit.Code.Ldloca_S) observedLocals.Add(Code[i].GetLocal(Body.Variables).Index);
+        }
+    }
+
+    /// <summary>"load; pop" has no effect, and the deobfuscator removes it.</summary>
+    void DropUnusedLoads() {
+        var targets = Code.SelectMany(x => x.Operand is Instruction t ? [t] : x.Operand as IList<Instruction> ?? []).ToHashSet();
+        var loads = new Stack<Instruction>();
+        foreach (var i in Code) {
+            if (targets.Contains(i)) loads.Clear();
+            if (i.IsLdarg() || i.IsLdloc() || i.IsLdcI4()) loads.Push(i);
+            else if (i.OpCode.Code == dnlib.DotNet.Emit.Code.Pop && loads.TryPop(out var load))
+                foreach (var x in new[] { load, i }) { x.OpCode = OpCodes.Nop; x.Operand = null; }
+            else if (i.OpCode.Code != dnlib.DotNet.Emit.Code.Nop) loads.Clear();
+        }
+    }
+
+    int End(Instruction? i) => i == null ? Code.Count : At[i];
+    public IEnumerable<int> Range(ExceptionHandler h) => Enumerable.Range(At[h.TryStart], End(h.TryEnd) - At[h.TryStart]);
+    public string Blocks(int p) => string.Join(";", Body.ExceptionHandlers.Select(h =>
+        p >= At[h.TryStart] && p < End(h.TryEnd) ? $"try {h.HandlerType} {h.CatchType?.FullName}" :
+        p >= At[h.HandlerStart] && p < End(h.HandlerEnd) ? $"in {h.HandlerType} {h.CatchType?.FullName}" :
+        h.FilterStart != null && p >= At[h.FilterStart] && p < At[h.HandlerStart] ? "filter" : null).Where(s => s != null));
+
+    public static string Kind(Instruction i) => i.IsLdarg() ? "ldarg" : i.IsStarg() ? "starg" : i.OpCode.Name;
+    public static string Text(Instruction i) => i.Operand switch {
+        Instruction or IList<Instruction> or null => "",
+        Local l => "V" + l.Index,
+        Parameter p => "A" + p.Index,
+        IMDTokenProvider and IFullName f => f.FullName,
+        var o => o.ToString()!,
+    };
+
+    /// <summary>Runs constant bookkeeping up to the next instruction that matters; null if it never gets to one.</summary>
+    public State? Advance(State s) {
+        var (pc, locals, stack) = (s.Pc, (int?[])s.Locals.Clone(), new Stack<int?>(s.Stack));
+        for (int n = 0; n < 100_000; n++) {
+            Live.Add(pc);
+            var i = Code[pc];
+            var c = i.OpCode.Code;
+            if (i.IsLdcI4()) stack.Push(i.GetLdcI4Value());
+            else if (i.IsLdloc()) stack.Push(locals[i.GetLocal(Body.Variables).Index]);
+            else if (i.IsStloc() && stack.Peek() != null) {
+                int v = i.GetLocal(Body.Variables).Index;
+                locals[v] = observedLocals.Contains(v) ? null : stack.Peek();
+                stack.Pop();
+            }
+            else if (c is dnlib.DotNet.Emit.Code.Nop or dnlib.DotNet.Emit.Code.Break) { }
+            else if (c is dnlib.DotNet.Emit.Code.Conv_I4 or dnlib.DotNet.Emit.Code.Conv_Ovf_I4 && stack.Peek() != null) { }
+            else if (c == dnlib.DotNet.Emit.Code.Pop && stack.Peek() != null) stack.Pop();
+            else if (c == dnlib.DotNet.Emit.Code.Br) { pc = At[(Instruction)i.Operand]; continue; }
+            else if (c is dnlib.DotNet.Emit.Code.Brtrue or dnlib.DotNet.Emit.Code.Brfalse && stack.Peek() is { } b) {
+                stack.Pop();
+                if (b != 0 == (c == dnlib.DotNet.Emit.Code.Brtrue)) { pc = At[(Instruction)i.Operand]; continue; }
+            }
+            else if (c == dnlib.DotNet.Emit.Code.Switch && stack.Peek() is { } k) {
+                stack.Pop();
+                var ts = (IList<Instruction>)i.Operand;
+                if ((uint)k < (uint)ts.Count) { pc = At[ts[k]]; continue; }
+            }
+            else if (c == dnlib.DotNet.Emit.Code.Ceq && stack.Count > 1 && stack.Peek() != null && stack.ElementAt(1) != null)
+                stack.Push(stack.Pop() == stack.Pop() ? 1 : 0);
+            else return new State(pc, locals, [.. stack.Reverse()]);
+            pc++;
+        }
+        return null;
+    }
+
+    public List<State> Step(State s) {
+        var i = Code[s.Pc];
+        var c = i.OpCode.Code;
+        var locals = s.Locals;
+        if (i.IsStloc()) { locals = (int?[])locals.Clone(); locals[i.GetLocal(Body.Variables).Index] = null; }
+        if (c is dnlib.DotNet.Emit.Code.Leave && hasFinally) locals = new int?[Locals];
+        i.CalculateStackUsage(returnsValue, out int push, out int pop);
+        var stack = pop == -1 ? [] : s.Stack[..^pop];
+        if (c == dnlib.DotNet.Emit.Code.Dup) stack = [.. stack, s.Stack[^1], s.Stack[^1]];
+        else stack = [.. stack, .. new int?[push]];
+        var next = new List<State>();
+        if (i.Operand is Instruction t) next.Add(new State(At[t], locals, stack));
+        else if (i.Operand is IList<Instruction> ts) next.AddRange(ts.Select(x => new State(At[x], locals, stack)));
+        if (i.OpCode.FlowControl is not (FlowControl.Branch or FlowControl.Return or FlowControl.Throw)) next.Add(new State(s.Pc + 1, locals, stack));
+        return next;
+    }
+}
