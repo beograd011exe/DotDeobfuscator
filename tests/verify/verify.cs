@@ -1,9 +1,11 @@
 // verify <original> <output of --no-rename>
-// Walks both versions of every method in lockstep. Constants are tracked, unknown branches fork, and each
-// instruction with an effect must match in opcode, operand, constant inputs and enclosing exception blocks.
+// Walks both versions of every method in lockstep. Switch-state locals are tracked as constants, unknown branches fork,
+// and each instruction with an effect must match in opcode, operand, symbolic inputs and enclosing exception blocks.
+// Symbols are constants, "A1" (argument load), "V1" (local load) or null (anything computed).
 using System.Collections.Concurrent;
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
+using Op = dnlib.DotNet.Emit.Code;
 
 const int Limit = 200_000;
 var a = Methods(args[0]);
@@ -13,7 +15,10 @@ int same = 0, capped = 0;
 Parallel.ForEach(a, pair => {
     if (!b.TryGetValue(pair.Key, out var other)) { problems.Add($"missing: {pair.Key}"); return; }
     string? r;
-    try { r = Compare(new Side(pair.Value), new Side(other)); } catch (Exception e) { r = e.GetType().Name + " " + e.Message; }
+    try {
+        var y = new Side(other);
+        r = Compare(new Side(pair.Value, y), y);
+    } catch (Exception e) { r = e.GetType().Name + " " + e.Message; }
     if (r == null) Interlocked.Increment(ref same);
     else if (r == "limit") { Interlocked.Increment(ref capped); Console.WriteLine($"undecided: {pair.Key}"); }
     else problems.Add($"{pair.Key}: {r}");
@@ -34,7 +39,7 @@ static string? Compare(Side x, Side y) {
     var seen = new HashSet<(string, string)>();
     var work = new Stack<(State, State)>();
     void Push(State s, State t) { if (seen.Add((s.Id(), t.Id()))) work.Push((s, t)); }
-    Push(new State(0, new int?[x.Locals], []), new State(0, new int?[y.Locals], []));
+    Push(new State(0, new string?[x.Locals], []), new State(0, new string?[y.Locals], []));
     var hx = x.Body.ExceptionHandlers; var hy = y.Body.ExceptionHandlers;
     void Handlers() {
         // Handlers whose try block became live pair up in order.
@@ -43,9 +48,9 @@ static string? Compare(Side x, Side y) {
         for (int i = 0; i < lx.Count; i++) {
             var (p, q) = (lx[i], ly[i]);
             if (p.HandlerType != q.HandlerType || p.CatchType?.FullName != q.CatchType?.FullName) throw new Exception("handler kind");
-            int?[] stack = p.IsCatch || p.IsFilter ? [null] : [];
-            Push(new State(x.At[p.HandlerStart], new int?[x.Locals], stack), new State(y.At[q.HandlerStart], new int?[y.Locals], stack));
-            if (p.IsFilter) Push(new State(x.At[p.FilterStart], new int?[x.Locals], stack), new State(y.At[q.FilterStart], new int?[y.Locals], stack));
+            string?[] stack = p.IsCatch || p.IsFilter ? [null] : [];
+            Push(new State(x.At[p.HandlerStart], new string?[x.Locals], stack), new State(y.At[q.HandlerStart], new string?[y.Locals], stack));
+            if (p.IsFilter) Push(new State(x.At[p.FilterStart], new string?[x.Locals], stack), new State(y.At[q.FilterStart], new string?[y.Locals], stack));
         }
     }
     while (true) {
@@ -69,7 +74,7 @@ static string? Compare(Side x, Side y) {
     }
 }
 
-record State(int Pc, int?[] Locals, int?[] Stack) {
+record State(int Pc, string?[] Locals, string?[] Stack) {
     public string Id() => Pc + "|" + string.Join(",", Locals) + "|" + string.Join(",", Stack);
 }
 
@@ -80,34 +85,31 @@ sealed class Side {
     public readonly HashSet<int> Live = [];
     public readonly int Locals;
     readonly bool returnsValue, hasFinally;
-    readonly HashSet<int> observedLocals = [];
+    readonly HashSet<int> tracked = [], dead = [];
 
-    public Side(MethodDef m) {
+    /// <param name="cleaned">The other side. Locals it never reads are dead: a read here would then show up as a mismatch.</param>
+    public Side(MethodDef m, Side? cleaned = null) {
         Body = m.Body;
         Body.SimplifyBranches();
         Code = Body.Instructions;
-        DropUnusedLoads();
         Locals = Body.Variables.Count;
         returnsValue = m.MethodSig.RetType.ElementType != ElementType.Void;
         hasFinally = Body.ExceptionHandlers.Any(h => h.IsFinally);
         for (int i = 0; i < Code.Count; i++) {
             At[Code[i]] = i;
-            // Address-taken locals can change behind our back.
-            if (Code[i].OpCode.Code is dnlib.DotNet.Emit.Code.Ldloca or dnlib.DotNet.Emit.Code.Ldloca_S) observedLocals.Add(Code[i].GetLocal(Body.Variables).Index);
         }
-    }
-
-    /// <summary>"load; pop" has no effect, and the deobfuscator removes it.</summary>
-    void DropUnusedLoads() {
-        var targets = Code.SelectMany(x => x.Operand is Instruction t ? [t] : x.Operand as IList<Instruction> ?? []).ToHashSet();
-        var loads = new Stack<Instruction>();
-        foreach (var i in Code) {
-            if (targets.Contains(i)) loads.Clear();
-            if (i.IsLdarg() || i.IsLdloc() || i.IsLdcI4()) loads.Push(i);
-            else if (i.OpCode.Code == dnlib.DotNet.Emit.Code.Pop && loads.TryPop(out var load))
-                foreach (var x in new[] { load, i }) { x.OpCode = OpCodes.Nop; x.Operand = null; }
-            else if (i.OpCode.Code != dnlib.DotNet.Emit.Code.Nop) loads.Clear();
+        var addressed = new HashSet<int>();
+        dead = Enumerable.Range(0, Locals).ToHashSet();
+        for (int i = 0; i < Code.Count; i++) {
+            bool address = Code[i].OpCode.Code == Op.Ldloca || Code[i].OpCode.Code == Op.Ldloca_S;
+            if (!address && !Code[i].IsLdloc()) continue;
+            int v = Code[i].GetLocal(Body.Variables).Index;
+            dead.Remove(v);
+            if (address) addressed.Add(v);
+            else if (i + 1 < Code.Count && Code[i + 1].OpCode.Code == Op.Switch) tracked.Add(v);
         }
+        tracked.ExceptWith(addressed);
+        if (cleaned != null) { dead = cleaned.dead; cleaned.tracked.Clear(); cleaned.tracked.UnionWith(tracked); }
     }
 
     int End(Instruction? i) => i == null ? Code.Count : At[i];
@@ -126,51 +128,71 @@ sealed class Side {
         var o => o.ToString()!,
     };
 
+    static int? Const(string? s) => int.TryParse(s, out int n) ? n : null;
+
     /// <summary>Runs constant bookkeeping up to the next instruction that matters; null if it never gets to one.</summary>
     public State? Advance(State s) {
-        var (pc, locals, stack) = (s.Pc, (int?[])s.Locals.Clone(), new Stack<int?>(s.Stack));
+        var (pc, locals, stack) = (s.Pc, (string?[])s.Locals.Clone(), new Stack<string?>(s.Stack));
         for (int n = 0; n < 100_000; n++) {
             Live.Add(pc);
             var i = Code[pc];
             var c = i.OpCode.Code;
-            if (i.IsLdcI4()) stack.Push(i.GetLdcI4Value());
-            else if (i.IsLdloc()) stack.Push(locals[i.GetLocal(Body.Variables).Index]);
-            else if (i.IsStloc() && stack.Peek() != null) {
-                int v = i.GetLocal(Body.Variables).Index;
-                locals[v] = observedLocals.Contains(v) ? null : stack.Peek();
+            string? top = stack.Count > 0 ? stack.Peek() : null;
+            string? second = stack.Count > 1 ? stack.ElementAt(1) : null;
+            int next = pc + 1;
+            if (i.IsLdcI4()) stack.Push(i.GetLdcI4Value().ToString());
+            else if (i.IsLdarg()) stack.Push(Text(i));
+            else if (i.IsLdloc()) stack.Push(locals[i.GetLocal(Body.Variables).Index] ?? Text(i));
+            else if (i.IsStloc() && Const(top) != null && tracked.Contains(i.GetLocal(Body.Variables).Index))
+                locals[i.GetLocal(Body.Variables).Index] = stack.Pop();
+            else if (i.IsStloc() && top != null && dead.Contains(i.GetLocal(Body.Variables).Index)) stack.Pop();
+            else if (c == Op.Nop) { }
+            else if ((c == Op.Conv_I4 || c == Op.Conv_Ovf_I4) && Const(top) != null) { }
+            else if (c == Op.Pop && top != null) stack.Pop();
+            else if (c == Op.Br) next = At[(Instruction)i.Operand];
+            else if ((c == Op.Brtrue || c == Op.Brfalse) && Const(top) is { } b) {
                 stack.Pop();
+                if (b != 0 == (c == Op.Brtrue)) next = At[(Instruction)i.Operand];
             }
-            else if (c is dnlib.DotNet.Emit.Code.Nop or dnlib.DotNet.Emit.Code.Break) { }
-            else if (c is dnlib.DotNet.Emit.Code.Conv_I4 or dnlib.DotNet.Emit.Code.Conv_Ovf_I4 && stack.Peek() != null) { }
-            else if (c == dnlib.DotNet.Emit.Code.Pop && stack.Peek() != null) stack.Pop();
-            else if (c == dnlib.DotNet.Emit.Code.Br) { pc = At[(Instruction)i.Operand]; continue; }
-            else if (c is dnlib.DotNet.Emit.Code.Brtrue or dnlib.DotNet.Emit.Code.Brfalse && stack.Peek() is { } b) {
-                stack.Pop();
-                if (b != 0 == (c == dnlib.DotNet.Emit.Code.Brtrue)) { pc = At[(Instruction)i.Operand]; continue; }
-            }
-            else if (c == dnlib.DotNet.Emit.Code.Switch && stack.Peek() is { } k) {
+            else if (c == Op.Switch && Const(top) is { } k) {
                 stack.Pop();
                 var ts = (IList<Instruction>)i.Operand;
-                if ((uint)k < (uint)ts.Count) { pc = At[ts[k]]; continue; }
+                if ((uint)k < (uint)ts.Count) next = At[ts[k]];
             }
-            else if (c == dnlib.DotNet.Emit.Code.Ceq && stack.Count > 1 && stack.Peek() != null && stack.ElementAt(1) != null)
-                stack.Push(stack.Pop() == stack.Pop() ? 1 : 0);
+            else if (Const(second) is { } l && Const(top) is { } r && Evaluate(c, l, r) is { } value) {
+                stack.Pop();
+                stack.Pop();
+                if (i.Operand is Instruction t) { if (value != 0) next = At[t]; }
+                else stack.Push(value.ToString());
+            }
             else return new State(pc, locals, [.. stack.Reverse()]);
-            pc++;
+            pc = next;
         }
         return null;
     }
+
+    static int? Evaluate(Op c, int l, int r) => c switch {
+        Op.Ceq or Op.Beq => l == r ? 1 : 0,
+        Op.Bne_Un => l != r ? 1 : 0,
+        Op.Cgt or Op.Bgt => l > r ? 1 : 0,
+        Op.Clt or Op.Blt => l < r ? 1 : 0,
+        Op.Bge => l >= r ? 1 : 0,
+        Op.Ble => l <= r ? 1 : 0,
+        Op.Add => unchecked(l + r), Op.Sub => unchecked(l - r), Op.Mul => unchecked(l * r),
+        Op.Xor => l ^ r, Op.And => l & r, Op.Or => l | r,
+        _ => null,
+    };
 
     public List<State> Step(State s) {
         var i = Code[s.Pc];
         var c = i.OpCode.Code;
         var locals = s.Locals;
-        if (i.IsStloc()) { locals = (int?[])locals.Clone(); locals[i.GetLocal(Body.Variables).Index] = null; }
-        if (c is dnlib.DotNet.Emit.Code.Leave && hasFinally) locals = new int?[Locals];
+        if (i.IsStloc()) { locals = (string?[])locals.Clone(); locals[i.GetLocal(Body.Variables).Index] = null; }
+        if (c is Op.Leave && hasFinally) locals = new string?[Locals];
         i.CalculateStackUsage(returnsValue, out int push, out int pop);
         var stack = pop == -1 ? [] : s.Stack[..^pop];
-        if (c == dnlib.DotNet.Emit.Code.Dup) stack = [.. stack, s.Stack[^1], s.Stack[^1]];
-        else stack = [.. stack, .. new int?[push]];
+        if (c == Op.Dup) stack = [.. stack, s.Stack[^1], s.Stack[^1]];
+        else stack = [.. stack, .. new string?[push]];
         var next = new List<State>();
         if (i.Operand is Instruction t) next.Add(new State(At[t], locals, stack));
         else if (i.Operand is IList<Instruction> ts) next.AddRange(ts.Select(x => new State(At[x], locals, stack)));

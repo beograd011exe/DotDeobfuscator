@@ -57,6 +57,20 @@ static class e {
         }
     }
 }
+class Button { public string Name { get; set; } public event EventHandler Click; public void Press() => Click?.Invoke(this, EventArgs.Empty); }
+class f {
+    Button a = new Button();
+    int id = 9;
+    int g;
+    EventHandler h;
+    public int b() => g;
+    public void b(int x) { g = x; }
+    public void i(EventHandler x) { h = (EventHandler)Delegate.Combine(h, x); }
+    public void j(EventHandler x) { h = (EventHandler)Delegate.Remove(h, x); }
+    public f() { a.Name = "btnOk"; a.Click += c; }
+    void c(object A_0, EventArgs A_1) { Console.WriteLine("[LoadData] pressed " + id); h?.Invoke(this, A_1); }
+    public void d() => a.Press();
+}
 static class Program {
     static void Main() {
         Console.WriteLine(e.b("\ucaad\ud5af\ud1b1\uc6b3\ucfb5\uc8b7\uceb9\ud9bb\udabd\ue0bf\uaac1\u2dc3\uaac5\ua4c7\ua5c9", 5));
@@ -64,6 +78,9 @@ static class Program {
         Console.WriteLine(x.a(1) + new b().a(2) + new b().a("s"));
         Console.WriteLine(new d<string>().b("generic") + new d<int>().b(4));
         for (int i = 0; i < 6; i++) Console.WriteLine(e.c(i) + " " + e.d(i));
+        var form = new f();
+        EventHandler handler = (s, a) => Console.WriteLine("raised " + form.b());
+        form.i(handler); form.b(7); form.d(); form.j(handler); form.d();
         var list = new List<int> { 1, 2, 3 };
         foreach (var n in list) Console.Write(n);
         Console.WriteLine();

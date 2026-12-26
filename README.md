@@ -3,8 +3,16 @@
 Static deobfuscator for .NET Framework / .NET assemblies protected with Dotfuscator. The target is parsed, never executed.
 
 ```
-dotnet build src -c Release -o bin
-bin\DotDeobfuscator.exe <input.exe|dll> [output] [--no-rename | --map=<Map.xml>]
+DotDeobfuscator.exe protected.exe                      writes protected-deobf.exe
+DotDeobfuscator.exe protected.exe -o clean.exe -f
+DotDeobfuscator.exe protected.exe --map Map.xml        original names, if you have the build's map
+DotDeobfuscator.exe library.dll --no-rename            keeps a library usable by its callers
+```
+
+Build the standalone executable (no .NET needed to run it) into `dist`:
+
+```
+dotnet publish src -c Release -r win-x64 -o dist
 ```
 
 Only use it on software you are entitled to analyse.
@@ -12,15 +20,16 @@ Only use it on software you are entitled to analyse.
 | Protection | Handling |
 |---|---|
 | Control flow | Removes opaque predicates (`switch (N == N)`), `if (true)` junk and switch-dispatched state machines |
-| String encryption | Finds the `string(string, int)` decrypter, inlines plaintext at each call |
-| Renaming | Original names are not in the file. Gives every obfuscated symbol a unique, typed name and writes `<output>.map.txt` (token, old, new) |
+| String encryption | Finds the classic `string(string, int)` decrypter, inlines plaintext at each call. Only tested on a synthetic sample |
+| Renaming | Original names are not in the file. Infers names from designer code, event wiring, accessors and log messages, restores event and property metadata, and numbers the rest. `<output>.map.txt` lists token, old name, new name and the clue used |
 | Renaming, with `--map` | Restores original names from the `Map.xml` Dotfuscator produced at build time |
 | Watermark | Removes `DotfuscatorAttribute` |
 
 Virtual members in class hierarchies that reach into other, non-framework assemblies keep their names: renaming them
 could break overrides that live elsewhere. Code that other assemblies call by name should be processed with `--no-rename`.
 
-Not handled: tamper/debug/expiry checks, assembly merging, mixed-mode assemblies.
+Inferred names are guesses, not originals. Not handled: the newer string encryption and resource encryption of
+Dotfuscator 7.x, tamper/debug/expiry checks, assembly merging, mixed-mode assemblies.
 
 ## Tests
 

@@ -3,58 +3,72 @@ using dnlib.DotNet;
 
 /// <summary>
 /// Original names are gone from the file, so unless a Map.xml supplies them this replaces a/b/c, which Dotfuscator reuses across as many
-/// overloads as it can, with unique names that say what kind of thing they are.
+/// overloads as it can, with unique names, using clues left in the code where there are any (see NameHints).
 /// </summary>
 static partial class Renamer {
     [GeneratedRegex("^[a-z][a-z0-9]{0,2}$")] private static partial Regex Short();
 
     public static List<string> Rename(ModuleDef module, DotfuscatorMap? original) {
-        var types = module.GetTypes().ToList();
-        var plan = new List<(IFullName Def, string Name)>();
+        var types = module.GetTypes().Where(t => !t.IsGlobalModuleType).ToList();
+        var methods = types.SelectMany(t => t.Methods).ToList();
         var pinned = ExternalHierarchies(types);
-        var taken = types.Select(t => t.Name.String).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var counters = new Dictionary<string, int>();
+        var plan = new Dictionary<IMemberDef, (string Name, string Why)>();
+        var members = types.ToDictionary(t => t, t => t.Fields.Select(f => f.Name.String).Concat(t.Methods.Select(m => m.Name.String))
+            .Concat(t.Properties.Select(p => p.Name.String)).Concat(t.Events.Select(e => e.Name.String)).ToHashSet());
+        var shortNames = types.ToDictionary(t => t, t => members[t].Count(n => Short().IsMatch(n)));
+        string NameOf(IMemberDef d) => plan.TryGetValue(d, out var p) ? p.Name.Split('`')[0] : BareName((IFullName)d);
 
-        foreach (var t in types) {
-            if (t.IsGlobalModuleType) continue;
-            if (original?.Types.GetValueOrDefault(t) is { } typeName) {
-                if (typeName != t.FullName) plan.Add((t, typeName));
-            }
-            else if (Short().IsMatch(BareName(t)) && t.Namespace.Length == 0) {
-                string kind = t.IsInterface ? "Interface" : t.IsEnum ? "Enum" : t.IsDelegate ? "Delegate" : t.IsValueType ? "Struct"
-                    : t.BaseType is { } b && b.FullName != "System.Object" && !Short().IsMatch(BareName(b)) ? Identifier(BareName(b)) : "Class";
-                string name;
-                do name = $"{kind}_{counters[kind] = counters.GetValueOrDefault(kind) + 1}"; while (!taken.Add(name));
-                int tick = t.Name.String.IndexOf('`');
-                plan.Add((t, tick < 0 ? name : name + t.Name.String[tick..]));
-            }
-
-            // Dotfuscator hands out a..z before two letter names, so "id" in a type without "a" is a real name.
-            var members = t.Fields.Select(f => f.Name.String).Concat(t.Methods.Select(m => m.Name.String))
-                .Concat(t.Properties.Select(p => p.Name.String)).Concat(t.Events.Select(e => e.Name.String)).ToHashSet();
-            bool Obfuscated(UTF8String n) => Short().IsMatch(n) && (n.Length == 1 || members.Contains("a"));
-            string Unique(string stem) {
-                for (int n = 1; ; n++) if (members.Add($"{stem}_{n}")) return $"{stem}_{n}";
-            }
-
-            foreach (var f in t.Fields.Where(f => Obfuscated(f.Name) || original?.Members.ContainsKey(f) == true))
-                if (original?.Members.GetValueOrDefault(f) is { } name) plan.Add((f, name));
-                else plan.Add((f, Unique(t.IsEnum ? "Value" : Camel(f.FieldType))));
-            foreach (var m in t.Methods) {
-                if (original?.Members.GetValueOrDefault(m) is { } name) {
-                    if (!m.IsVirtual || !pinned.Contains(t)) plan.Add((m, name));
-                }
-                else if (Obfuscated(m.Name) && !m.IsRuntimeSpecialName && !m.IsPinvokeImpl) {
-                    // Overrides and implementations must keep matching: same old name, same new name.
-                    if (!m.IsVirtual) plan.Add((m, Unique("method")));
-                    else if (!pinned.Contains(t)) plan.Add((m, "vmethod_" + m.Name));
-                }
-                NameParameters(m);
-            }
-            if (t.BaseType?.FullName == "System.Attribute") continue; // named arguments refer to properties by name
-            foreach (var p in t.Properties.Where(p => Obfuscated(p.Name))) plan.Add((p, Unique("Property")));
-            foreach (var e in t.Events.Where(e => Obfuscated(e.Name))) plan.Add((e, Unique("Event")));
+        // Exact unless taken, then numbered. Generic stems are always numbered.
+        string Unique(TypeDef t, string stem, bool numbered) {
+            if (!numbered && members[t].Add(stem)) return stem;
+            for (int n = numbered ? 1 : 2; ; n++) if (members[t].Add($"{stem}_{n}")) return $"{stem}_{n}";
         }
+        void Set(IMemberDef d, string stem, string why, bool numbered = false) {
+            if (!plan.ContainsKey(d)) plan[d] = (Unique(d.DeclaringType, stem, numbered), why);
+        }
+
+        RenameTypes();
+        if (original != null)
+            foreach (var (d, name) in original.Members)
+                if (d is not MethodDef { IsVirtual: true } || !pinned.Contains(d.DeclaringType)) plan[d] = (name, "map");
+
+        // C# methods are not named like this, but fields can be ("id"). Dotfuscator counts a..z, a0..zz, so a field
+        // name far beyond the number of members was never handed out by it.
+        bool Obfuscated(IMemberDef d) => !plan.ContainsKey(d) && Short().IsMatch(d.Name)
+            && (d is MethodDef || Ordinal(d.Name) <= 26 + 2 * shortNames[d.DeclaringType]);
+        bool Free(MethodDef m) => Obfuscated(m) && !m.IsVirtual && !m.IsRuntimeSpecialName && !m.IsPinvokeImpl;
+
+        if (original == null) {
+            foreach (var (f, name) in NameHints.DesignerNames(methods)) {
+                if (f.Name == name) plan[f] = (name, "unchanged");
+                else if (Obfuscated(f)) Set(f, name, "designer");
+            }
+            foreach (var t in types) {
+                RestoreEvents(t);
+                RestoreProperties(t);
+            }
+        }
+        foreach (var f in types.SelectMany(t => t.Fields).Where(Obfuscated))
+            Set(f, f.DeclaringType.IsEnum ? "Value" : Camel(f.FieldType), "type", true);
+        if (original == null) {
+            var typeNames = types.Select(t => NameOf(t)).ToHashSet();
+            foreach (var t in types) {
+                if (NameHints.InitializeComponent(t) is { } init && Free(init)) Set(init, "InitializeComponent", "designer");
+                foreach (var (m, name) in NameHints.LoggedNames(t, typeNames)) if (Free(m)) Set(m, name, "log message");
+            }
+            foreach (var (m, uses) in NameHints.EventWiring(methods)) {
+                if (!Free(m)) continue;
+                var events = uses.Select(u => EventName(u.Add)).Distinct().ToList();
+                if (events.Count != 1 || events[0] is not { } e) continue;
+                Set(m, uses.Count == 1 && uses.First().Source is { } source ? $"{NameOf(source)}_{e}" : "Handle" + e, "event wiring");
+            }
+        }
+        foreach (var m in methods.Where(Obfuscated)) {
+            // Overrides and implementations must keep matching: same old name, same new name.
+            if (Free(m)) Set(m, "method", "-", true);
+            else if (m.IsVirtual && !pinned.Contains(m.DeclaringType)) plan[m] = ("vmethod_" + m.Name, "-");
+        }
+        foreach (var m in methods) NameParameters(m);
 
         // References through generic instances carry their own copy of the name.
         var refs = new List<(MemberRef Ref, IMemberDef Def)>();
@@ -63,27 +77,107 @@ static partial class Renamer {
             if (o is MemberRef r && r.DeclaringType?.ScopeType is TypeDef)
                 if ((IMemberDef?)(r.IsFieldRef ? r.ResolveField() : r.ResolveMethod()) is { } def) refs.Add((r, def));
         }
-        foreach (var m in types.SelectMany(t => t.Methods)) {
+        foreach (var m in methods) {
             foreach (var o in m.Overrides) { Link(o.MethodBody); Link(o.MethodDeclaration); }
             if (m.HasBody) foreach (var i in m.Body.Instructions) Link(i.Operand);
         }
 
-        var map = plan.Select(p => $"{((IMDTokenProvider)p.Def).MDToken.Raw:X8} {p.Def.FullName} => {p.Name}").ToList();
+        var map = plan.Where(p => p.Value.Why != "unchanged")
+            .Select(p => $"{((IMDTokenProvider)p.Key).MDToken.Raw:X8} {((IFullName)p.Key).FullName} => {p.Value.Name} [{p.Value.Why}]").ToList();
         var resources = types.ToLookup(t => t.ReflectionFullName + ".resources");
         var ownedResources = module.Resources.Select(r => (r, Type: resources[r.Name].FirstOrDefault())).Where(x => x.Type != null).ToList();
-        foreach (var (def, name) in plan) {
+        foreach (var (def, (name, _)) in plan) {
             if (def is TypeDef type && original?.Types.ContainsKey(type) == true) {
                 string own = name[(name.LastIndexOf('/') + 1)..];
                 int dot = type.IsNested ? -1 : own.LastIndexOf('.');
                 type.Namespace = dot < 0 ? "" : own[..dot];
                 type.Name = own[(dot + 1)..];
             }
-            else def.Name = name;
+            else ((IFullName)def).Name = name;
         }
         foreach (var (r, def) in refs) r.Name = def.Name;
         foreach (var (r, owner) in ownedResources) r.Name = owner!.ReflectionFullName + ".resources";
         return map;
+
+        void RenameTypes() {
+            var taken = types.Select(t => BareName(t)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var counters = new Dictionary<string, int>();
+            var logged = original == null ? NameHints.LoggedTypeNames(types) : [];
+            foreach (var t in types) {
+                if (original?.Types.GetValueOrDefault(t) is { } typeName) {
+                    if (typeName != t.FullName) plan[t] = (typeName, "map");
+                    continue;
+                }
+                if (!Short().IsMatch(BareName(t)) || t.Namespace.Length > 0) continue;
+                int tick = t.Name.String.IndexOf('`');
+                string arity = tick < 0 ? "" : t.Name.String[tick..];
+                if (logged.GetValueOrDefault(t) is { } said && taken.Add(said)) { plan[t] = (said + arity, "log message"); continue; }
+                string kind = t.IsInterface ? "Interface" : t.IsEnum ? "Enum" : t.IsDelegate ? "Delegate" : t.IsValueType ? "Struct"
+                    : t.BaseType is { } b && b.FullName != "System.Object" && !Short().IsMatch(BareName(b)) ? Identifier(BareName(b))
+                    : t.IsNested && NameHints.Generated(t) ? "Closure" : "Class";
+                string name;
+                do name = $"{kind}_{counters[kind] = counters.GetValueOrDefault(kind) + 1}"; while (!taken.Add(name));
+                plan[t] = (name + arity, "-");
+            }
+        }
+
+        // Dotfuscator drops property and event metadata, leaving bare accessor methods. Put it back.
+        void RestoreEvents(TypeDef t) {
+            foreach (var g in t.Methods.Where(Free).Select(m => (m, Hint: NameHints.EventAccessor(m))).Where(x => x.Hint != null)
+                         .GroupBy(x => x.Hint!.Value.Field).ToList()) {
+                var add = g.Where(x => x.Hint!.Value.Add).Select(x => x.m).ToList();
+                var remove = g.Where(x => !x.Hint!.Value.Add).Select(x => x.m).ToList();
+                if (add.Count != 1 || remove.Count != 1 || g.Key.FieldType.ToTypeDefOrRef() is not { } handler) continue;
+                bool known = !Obfuscated(g.Key);
+                string name = known ? NameOf(g.Key) : Unique(t, "Event", true);
+                if (known && t.Events.Any(e => e.Name == name)) continue;
+                if (!known) plan[g.Key] = (name, "event"); // same name as its event, as the compiler does it
+                Set(add[0], "add_" + name, "event");
+                Set(remove[0], "remove_" + name, "event");
+                add[0].IsSpecialName = remove[0].IsSpecialName = true;
+                t.Events.Add(new EventDefUser(name, handler) { AddMethod = add[0], RemoveMethod = remove[0] });
+            }
+        }
+
+        void RestoreProperties(TypeDef t) {
+            // Fields behind properties that kept their names.
+            foreach (var p in t.Properties)
+                if (p.GetMethod is { } get && !Short().IsMatch(p.Name) && NameHints.TrivialAccess(get, false) is { } f && Obfuscated(f))
+                    Set(f, NameHints.Generated(f) ? $"<{p.Name}>k__BackingField" : LowerFirst(p.Name), "property");
+            var getters = Accessors(false);
+            var setters = Accessors(true);
+            foreach (var field in getters.Keys) {
+                var get = getters[field];
+                var set = setters.GetValueOrDefault(field);
+                bool known = !Obfuscated(field) && !NameOf(field).StartsWith('<');
+                string name = Unique(t, UpperFirst(known ? NameOf(field).TrimStart('_') : Camel(field.FieldType)), !known);
+                if (!known) Set(field, NameHints.Generated(field) ? $"<{name}>k__BackingField" : LowerFirst(name), "property");
+                Set(get, "get_" + name, "property");
+                var property = new PropertyDefUser(name, get.IsStatic ? PropertySig.CreateStatic(field.FieldType) : PropertySig.CreateInstance(field.FieldType)) { GetMethod = get };
+                get.IsSpecialName = true;
+                if (set != null) {
+                    Set(set, "set_" + name, "property");
+                    set.IsSpecialName = true;
+                    property.SetMethod = set;
+                }
+                t.Properties.Add(property);
+            }
+
+            Dictionary<FieldDef, MethodDef> Accessors(bool setter) => t.Methods.Where(Free)
+                .Select(m => (m, Field: NameHints.TrivialAccess(m, setter))).Where(x => x.Field != null)
+                .GroupBy(x => x.Field!).ToDictionary(g => g.Key, g => g.First().m);
+        }
+
+        string? EventName(IMethod add) {
+            string name = add.ResolveMethodDef() is { } d ? NameOf(d) : add.Name;
+            return name.StartsWith("add_") ? name["add_".Length..] : null;
+        }
     }
+
+    static int Ordinal(string s) => s.Skip(1).Aggregate(s[0] - 'a', (v, c) => (v + 1) * 36 + (char.IsDigit(c) ? c - '0' : c - 'a' + 10));
+
+    static string UpperFirst(string s) => char.ToUpperInvariant(s[0]) + s[1..];
+    static string LowerFirst(string s) => char.ToLowerInvariant(s[0]) + s[1..];
 
     /// <summary>Types related to a non-framework external type, whose virtual names we cannot see and must not break.</summary>
     static HashSet<TypeDef> ExternalHierarchies(List<TypeDef> types) {
@@ -129,7 +223,7 @@ static partial class Renamer {
         if (s.Length > 1 && s[0] == 'I' && char.IsUpper(s[1])) s = s[1..];
         s = type.ElementType switch {
             ElementType.Boolean => "flag", ElementType.String => "text", ElementType.Object => "obj",
-            >= ElementType.Char and <= ElementType.R8 => "num", _ => char.ToLowerInvariant(s[0]) + s[1..],
+            >= ElementType.Char and <= ElementType.R8 => "num", _ => LowerFirst(s),
         } + suffix;
         return s is "object" or "string" or "event" or "delegate" or "lock" or "params" or "base" or "operator" ? s + "Value" : s;
     }

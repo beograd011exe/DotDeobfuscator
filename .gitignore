@@ -1,4 +1,5 @@
 bin/
 obj/
+dist/
 logs/
 tests/out/
