@@ -38,7 +38,7 @@ static Dictionary<string, MethodDef> Methods(string path) {
 static string? Compare(Side x, Side y) {
     var seen = new HashSet<(string, string)>();
     var work = new Stack<(State, State)>();
-    void Push(State s, State t) { if (seen.Add((s.Id(), t.Id()))) work.Push((s, t)); }
+    void Push(State s, State t) { s = x.Trim(s); t = y.Trim(t); if (seen.Add((s.Id(), t.Id()))) work.Push((s, t)); }
     Push(new State(0, new string?[x.Locals], []), new State(0, new string?[y.Locals], []));
     var hx = x.Body.ExceptionHandlers; var hy = y.Body.ExceptionHandlers;
     void Handlers() {
@@ -128,6 +128,36 @@ sealed class Side {
         var o => o.ToString()!,
     };
 
+    HashSet<int>[]? live;
+
+    /// <summary>Forgets constants that are never read again. Without this, stale state variables multiply the states.</summary>
+    public State Trim(State s) {
+        if (s.Locals.All(v => v == null)) return s;
+        live ??= Liveness();
+        return s with { Locals = s.Locals.Select((v, i) => live[s.Pc].Contains(i) ? v : null).ToArray() };
+    }
+
+    /// <summary>Tracked locals that may be read before being overwritten. Handlers start with unknown locals, so they do not count.</summary>
+    HashSet<int>[] Liveness() {
+        var result = Code.Select(_ => new HashSet<int>()).ToArray();
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (int p = Code.Count - 1; p >= 0; p--) {
+                var i = Code[p];
+                var now = new HashSet<int>();
+                if (i.Operand is Instruction t) now.UnionWith(result[At[t]]);
+                else if (i.Operand is IList<Instruction> ts) foreach (var x in ts) now.UnionWith(result[At[x]]);
+                if (i.OpCode.FlowControl is not (FlowControl.Branch or FlowControl.Return or FlowControl.Throw) && p + 1 < Code.Count) now.UnionWith(result[p + 1]);
+                if (i.IsStloc()) now.Remove(i.GetLocal(Body.Variables).Index);
+                if (i.IsLdloc() && tracked.Contains(i.GetLocal(Body.Variables).Index)) now.Add(i.GetLocal(Body.Variables).Index);
+                if (now.Count != result[p].Count) { result[p] = now; changed = true; }
+            }
+        }
+        return result;
+    }
+
+    bool Literal(int p) => p >= 0 && (Code[p].IsLdcI4() || Code[p].OpCode.Code is Op.Conv_I4 or Op.Conv_Ovf_I4 && Literal(p - 1));
+
     static int? Const(string? s) => int.TryParse(s, out int n) ? n : null;
 
     /// <summary>Runs constant bookkeeping up to the next instruction that matters; null if it never gets to one.</summary>
@@ -143,7 +173,8 @@ sealed class Side {
             if (i.IsLdcI4()) stack.Push(i.GetLdcI4Value().ToString());
             else if (i.IsLdarg()) stack.Push(Text(i));
             else if (i.IsLdloc()) stack.Push(locals[i.GetLocal(Body.Variables).Index] ?? Text(i));
-            else if (i.IsStloc() && Const(top) != null && tracked.Contains(i.GetLocal(Body.Variables).Index))
+            // Literals only: following computed values would unroll counting loops.
+            else if (i.IsStloc() && Const(top) != null && Literal(pc - 1) && tracked.Contains(i.GetLocal(Body.Variables).Index))
                 locals[i.GetLocal(Body.Variables).Index] = stack.Pop();
             else if (i.IsStloc() && top != null && dead.Contains(i.GetLocal(Body.Variables).Index)) stack.Pop();
             else if (c == Op.Nop) { }
