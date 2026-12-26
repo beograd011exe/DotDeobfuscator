@@ -1,0 +1,28 @@
+name: Unsupported protection
+description: A Dotfuscator version or feature the tool does not handle yet
+labels: [enhancement, protection]
+body:
+  - type: markdown
+    attributes:
+      value: A small program of your own, both protected and unprotected, helps most. Please do not post third-party binaries.
+  - type: input
+    id: version
+    attributes:
+      label: Dotfuscator version
+      placeholder: "7.x, or the marker line the tool prints"
+    validations:
+      required: true
+  - type: dropdown
+    id: feature
+    attributes:
+      label: Protection
+      options: [String encryption, Resource encryption, Control flow, Renaming or Map.xml, Assembly merging, Runtime checks, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What it looks like, and IL or a link to your own sample if you have one
+    validations:
+      required: true

@@ -16,6 +16,11 @@ foreach ($case in @{ name = 'plain'; extra = @() }, @{ name = 'map'; extra = @('
     Assert ($log -match '1 decrypted, 1 decrypter') "$($case.name): string decrypted"
     Assert (((dotnet $dll) -join "`n") -ceq $expected) "$($case.name): same program output"
 }
+& "$root/bin/DotDeobfuscator.exe" "$out/fixture.dll" -o "$out/same-names.dll" --force --no-rename | Out-Null
+dotnet build "$PSScriptRoot/verify" -c Release -o "$out/verify" -v q --nologo; Assert ($LASTEXITCODE -eq 0) 'verifier builds'
+# Decryption changes strings on purpose, so exactly the one method that prints the encrypted string may differ.
+$verdict = (& "$out/verify/verify.exe" "$out/fixture.dll" "$out/same-names.dll") -join "`n"
+Assert ($verdict -match ' 1 different, 0 undecided' -and $verdict -match 'Program #0 Main') 'verifier: only the decrypted call differs'
 $names = Get-Content "$out/map.dll.map.txt" -Raw
 foreach ($n in 'Acme.IShape', 'Acme.Circle', 'Describe', 'Label', 'size') { Assert ($names -match "=> $n") "map: restores $n" }
 $names = Get-Content "$out/plain.dll.map.txt" -Raw

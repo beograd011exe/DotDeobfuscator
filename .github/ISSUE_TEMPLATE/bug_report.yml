@@ -1,0 +1,55 @@
+name: Bug report
+description: The tool crashes, hangs, or its output is wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please do not attach or link third-party binaries you have no right to share.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What goes wrong?
+      options:
+        - The tool crashes or reports an error
+        - The tool hangs
+        - The cleaned file does not run or behaves differently
+        - Obfuscation is left in the output
+        - Wrong or broken names
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command and console output
+      description: Includes the "Dotfuscator marker" line, which shows the Dotfuscator version. Remove private paths.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: il
+    attributes:
+      label: IL of an affected method
+      description: "If you can share it: `ilspycmd -il -t Namespace.Type protected.dll`"
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: DotDeobfuscator version
+      description: Release tag or commit
+    validations:
+      required: true
+  - type: checkboxes
+    id: rights
+    attributes:
+      label: Permission
+      options:
+        - label: I am entitled to analyse this software and to share what I posted here
+          required: true
