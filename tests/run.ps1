@@ -34,3 +34,4 @@ foreach ($bad in @(), @('nope.dll'), @('--what'), @("$out/fixture.dll", '-o'), @
     & $exe @bad 2>$null; Assert ($LASTEXITCODE -eq 2) "rejects arguments: $bad"
 }
 & $exe "$PSScriptRoot/map.xml" -o "$out/x.dll" 2>$null; Assert ($LASTEXITCODE -eq 1) 'reports a non-assembly without crashing'
+exit 0 # not the exit code of the last command, which was meant to fail
