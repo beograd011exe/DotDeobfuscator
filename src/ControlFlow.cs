@@ -1,3 +1,4 @@
+using dnlib.DotNet;
 using dnlib.DotNet.Writer;
 using dnlib.DotNet.Emit;
 
@@ -10,6 +11,7 @@ using dnlib.DotNet.Emit;
 static class ControlFlow {
     public static void Clean(CilBody body) {
         body.SimplifyBranches();
+        Unwrap(body);
         // Each pass either shrinks the body or shortens edges. The cap is only a safety net.
         for (int n = 0; n < 200 && new Pass(body).Run(); n++) { }
         // Deleting code can leave a block that is only reached from below with values on the stack. The CLR accepts that,
@@ -18,6 +20,41 @@ static class ControlFlow {
         body.OptimizeBranches();
         // The code never got deeper, so the original limit is still a safe one.
         if (!Measurable(body)) body.KeepOldMaxStack = true;
+    }
+
+    /// <summary>
+    /// Dotfuscator 4.31 passes constants through "stloc v; ldloca v; ldind.i4". Reading an int through its address is just ldloc,
+    /// and when every read of v directly follows its own store, v carries nothing and both instructions can go.
+    /// </summary>
+    static void Unwrap(CilBody body) {
+        var code = body.Instructions;
+        var entered = code.SelectMany(x => x.Operand switch {
+            Instruction t => [t], IList<Instruction> ts => ts, _ => Enumerable.Empty<Instruction>(),
+        }).Concat(body.ExceptionHandlers.SelectMany(h => new[] { h.TryStart, h.TryEnd, h.FilterStart, h.HandlerStart, h.HandlerEnd }))
+            .Where(x => x != null).ToHashSet();
+
+        var wrappers = new HashSet<Local>();
+        for (int i = 1; i < code.Count; i++) {
+            if (code[i].OpCode.Code != Code.Ldind_I4 || entered.Contains(code[i]) || code[i - 1].OpCode.Code is not (Code.Ldloca or Code.Ldloca_S)
+                || code[i - 1].GetLocal(body.Variables) is not { } v || v.Type.ElementType != ElementType.I4) continue;
+            code[i - 1].OpCode = OpCodes.Ldloc;
+            code[i].OpCode = OpCodes.Nop;
+            wrappers.Add(v);
+        }
+        if (wrappers.Count == 0) return;
+
+        bool FollowsStore(int i, Local v) => i > 0 && code[i].IsLdloc() && !entered.Contains(code[i])
+            && code[i - 1].IsStloc() && code[i - 1].GetLocal(body.Variables) == v;
+        for (int i = 0; i < code.Count; i++)
+            if ((code[i].IsLdloc() || code[i].OpCode.Code is Code.Ldloca or Code.Ldloca_S)
+                && code[i].GetLocal(body.Variables) is { } v && !FollowsStore(i, v)) wrappers.Remove(v);
+        for (int i = 1; i < code.Count; i++) {
+            if (!code[i].IsLdloc() || code[i].GetLocal(body.Variables) is not { } v || !wrappers.Contains(v)) continue;
+            foreach (var x in new[] { code[i - 1], code[i] }) { x.OpCode = OpCodes.Nop; x.Operand = null; }
+        }
+        // The later passes look at neighbouring instructions, so the nops have to go now.
+        for (int i = code.Count - 1; i >= 0; i--)
+            if (code[i].OpCode.Code == Code.Nop && !entered.Contains(code[i])) code.RemoveAt(i);
     }
 
     static bool Measurable(CilBody body) => MaxStackCalculator.GetMaxStack(body.Instructions, body.ExceptionHandlers, out _);

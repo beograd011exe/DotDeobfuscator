@@ -21,6 +21,19 @@ dotnet build "$PSScriptRoot/verify" -c Release -o "$out/verify" -v q --nologo; A
 # Decryption changes strings on purpose, so exactly the one method that prints the encrypted string may differ.
 $verdict = (& "$out/verify/verify.exe" "$out/fixture.dll" "$out/same-names.dll") -join "`n"
 Assert ($verdict -match ' 1 different, 0 undecided' -and $verdict -match 'Program #0 Main') 'verifier: only the decrypted call differs'
+# Dotfuscator 4.31 passes every constant through "stloc v; ldloca v; ldind.i4". It must clean up to the same code.
+& "$out/verify/verify.exe" --wrap "$out/fixture.dll" "$out/wrapped.dll"; Assert ($LASTEXITCODE -eq 0) 'wrapped: fixture written'
+$counts = foreach ($name in 'fixture', 'wrapped') {
+    $log = (& "$root/bin/DotDeobfuscator.exe" "$out/$name.dll" -o "$out/$name-clean.dll" --force --no-rename) -join "`n"
+    if ($log -match '-> (\d+) instructions') { $Matches[1] }
+}
+Assert ($counts.Count -eq 2 -and $counts[0] -eq $counts[1]) "wrapped: nothing left of the wrapping ($($counts -join ' vs ') instructions)"
+foreach ($name in 'wrapped', 'wrapped-clean') {
+    Copy-Item "$out/fixture.runtimeconfig.json" "$out/$name.runtimeconfig.json"
+    Assert (((dotnet "$out/$name.dll") -join "`n") -ceq $expected) "${name}: same program output"
+}
+$verdict = (& "$out/verify/verify.exe" "$out/wrapped.dll" "$out/wrapped-clean.dll") -join "`n"
+Assert ($verdict -match ' 1 different, 0 undecided' -and $verdict -match 'Program #0 Main') 'wrapped: only the decrypted call differs'
 $names = Get-Content "$out/map.dll.map.txt" -Raw
 foreach ($n in 'Acme.IShape', 'Acme.Circle', 'Describe', 'Label', 'size') { Assert ($names -match "=> $n") "map: restores $n" }
 $names = Get-Content "$out/plain.dll.map.txt" -Raw

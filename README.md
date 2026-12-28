@@ -54,7 +54,7 @@ Renaming a library breaks the programs that link against it. Use `--no-rename` i
 
 `<output>.map.txt` lists every renamed symbol: token, old name, new name and the clue used.
 
-Tested on real assemblies protected with Dotfuscator 4.3, 4.10 and 6.5.
+Tested on real assemblies protected with Dotfuscator 4.3, 4.10, 4.31 and 6.5.
 
 ### Limitations
 

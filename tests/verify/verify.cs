@@ -1,4 +1,5 @@
 // verify <original> <output of --no-rename>
+// verify --wrap <input> <output>: adds the constant wrapping and opaque predicates of Dotfuscator 4.31, to test against
 // Walks both versions of every method in lockstep. Switch-state locals are tracked as constants, unknown branches fork,
 // and each instruction with an effect must match in opcode, operand, symbolic inputs and enclosing exception blocks.
 // Symbols are constants, "A1" (argument load), "V1" (local load) or null (anything computed).
@@ -8,6 +9,7 @@ using dnlib.DotNet.Emit;
 using Op = dnlib.DotNet.Emit.Code;
 
 const int Limit = 200_000;
+if (args[0] == "--wrap") { Wrap(args[1], args[2]); return 0; }
 var a = Methods(args[0]);
 var b = Methods(args[1]);
 var problems = new ConcurrentBag<string>();
@@ -26,6 +28,26 @@ Parallel.ForEach(a, pair => {
 foreach (var p in problems.Take(15)) Console.WriteLine(p);
 Console.WriteLine($"{a.Count} methods: {same} equivalent, {problems.Count} different, {capped} undecided (state limit)");
 return problems.IsEmpty && capped == 0 ? 0 : 1;
+
+static void Wrap(string from, string to) {
+    var module = ModuleDefMD.Load(File.ReadAllBytes(from));
+    foreach (var body in module.GetTypes().SelectMany(t => t.Methods).Where(m => m.HasBody).Select(m => m.Body)) {
+        body.SimplifyBranches();
+        var code = body.Instructions;
+        var v = body.Variables.Add(new Local(module.CorLibTypes.Int32));
+        body.InitLocals = true;
+        IEnumerable<Instruction> Through() => [Instruction.Create(OpCodes.Stloc, v), Instruction.Create(OpCodes.Ldloca, v), Instruction.Create(OpCodes.Ldind_I4)];
+        for (int i = code.Count - 1; i >= 0; i--)
+            if (code[i].IsLdcI4()) foreach (var x in Through().Reverse()) code.Insert(i + 1, x);
+        // switch (N == N), then if (true)
+        var first = code[0];
+        Instruction[] junk = [Instruction.CreateLdcI4(-22517), .. Through(), Instruction.CreateLdcI4(-22517), .. Through(), Instruction.Create(OpCodes.Ceq),
+            Instruction.Create(OpCodes.Switch, new[] { first, first, first }), Instruction.CreateLdcI4(1), .. Through(), Instruction.Create(OpCodes.Brfalse, first)];
+        for (int i = 0; i < junk.Length; i++) code.Insert(i, junk[i]);
+        body.OptimizeBranches();
+    }
+    module.Write(to);
+}
 
 static Dictionary<string, MethodDef> Methods(string path) {
     var all = new Dictionary<string, MethodDef>();
@@ -92,6 +114,17 @@ sealed class Side {
         Body = m.Body;
         Body.SimplifyBranches();
         Code = Body.Instructions;
+        // Reading an int through its address is just reading it.
+        var wrapped = new HashSet<int>();
+        for (int i = 1; i < Code.Count; i++) {
+            if (Code[i].OpCode.Code != Op.Ldind_I4 || Code[i - 1].OpCode.Code is not (Op.Ldloca or Op.Ldloca_S)) continue;
+            var v = Code[i - 1].GetLocal(Body.Variables);
+            if (v.Type.ElementType != ElementType.I4) continue;
+            Code[i - 1].OpCode = OpCodes.Ldloc;
+            Code[i].OpCode = OpCodes.Nop;
+            wrapped.Add(v.Index);
+        }
+        tracked.UnionWith(wrapped);
         Locals = Body.Variables.Count;
         returnsValue = m.MethodSig.RetType.ElementType != ElementType.Void;
         hasFinally = Body.ExceptionHandlers.Any(h => h.IsFinally);
@@ -156,7 +189,9 @@ sealed class Side {
         return result;
     }
 
-    bool Literal(int p) => p >= 0 && (Code[p].IsLdcI4() || Code[p].OpCode.Code is Op.Conv_I4 or Op.Conv_Ovf_I4 && Literal(p - 1));
+    bool Literal(int p) => p >= 0 && (Code[p].IsLdcI4() || Code[p].OpCode.Code is Op.Conv_I4 or Op.Conv_Ovf_I4 or Op.Nop && Literal(p - 1)
+        // "N; stloc v; ldloc v" is still the literal N
+        || p > 1 && Code[p].IsLdloc() && Code[p - 1].IsStloc() && Code[p].GetLocal(Body.Variables) == Code[p - 1].GetLocal(Body.Variables) && Literal(p - 2));
 
     static int? Const(string? s) => int.TryParse(s, out int n) ? n : null;
 
