@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/banner.webp" alt="DotDeobfuscator - Static .NET Assembly Deobfuscation" width="100%">
+</p>
+
 # DotDeobfuscator
 
 [![CI](https://github.com/beograd011exe/DotDeobfuscator/actions/workflows/ci.yml/badge.svg)](https://github.com/beograd011exe/DotDeobfuscator/actions/workflows/ci.yml)
