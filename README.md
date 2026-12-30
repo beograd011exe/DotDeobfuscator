@@ -50,22 +50,23 @@ Renaming a library breaks the programs that link against it. Use `--no-rename` i
 
 | Protection | Handling |
 |---|---|
-| Control flow | Removes opaque predicates (`switch (N == N)`), `if (true)` junk and switch-dispatched state machines |
+| Control flow | Removes opaque predicates (`switch (N == N)`), `if (true)` junk, constants hidden in arithmetic and switch-dispatched state machines |
 | Renaming | Infers names from designer code, event wiring, accessors and log messages, restores event and property metadata, and numbers the rest |
 | Renaming, with `--map` | Restores original names from the `Map.xml` Dotfuscator produced at build time |
-| String encryption | Finds the classic `string(string, int)` decrypter and inlines the plaintext at each call |
-| Watermark | Removes `DotfuscatorAttribute` |
+| String encryption | Finds the classic `string(string, int)` decrypter, or the `string(string, int, string)` one of 7.x, inlines the plaintext at each call and removes the decrypter |
+| Watermark | Removes `DotfuscatorAttribute` and the notice the evaluation edition adds to the assembly title |
+| Injected runtime | Removes the native key derivation and hook detection of 7.x (`PreEmptive.Protection.Runtime`) if nothing uses it |
 
 `<output>.map.txt` lists every renamed symbol: token, old name, new name and the clue used.
 
-Tested on real assemblies protected with Dotfuscator 4.3, 4.10, 4.31 and 6.5.
+Tested on real assemblies protected with Dotfuscator 4.3, 4.10, 4.31, 6.5 and 7.10.
 
 ### Limitations
 
 - Inferred names are guesses. Original names are not in the file.
-- String decryption and `--map` are only tested on a synthetic sample so far.
+- `--map` and the two-argument string decrypter are only tested on a synthetic sample so far.
   [Reports](https://github.com/beograd011exe/DotDeobfuscator/issues/new/choose) from real files are welcome.
-- Not handled: the newer string encryption and resource encryption of Dotfuscator 7.x, tamper/debug/expiry checks,
+- Not handled: the "V2" string encryption (keys from a native library) and resource encryption of Dotfuscator 7.x, tamper/debug/expiry checks,
   assembly merging, mixed-mode assemblies.
 - Virtual members in class hierarchies that reach into other, non-framework assemblies keep their names, because
   renaming them could break overrides that live elsewhere.

@@ -33,6 +33,7 @@ Keep changes small and focused, and use [Conventional Commits](https://www.conve
 | `src/Program.cs` | Command line and overall sequence |
 | `src/ControlFlow.cs` | Control flow cleanup by jump threading |
 | `src/Strings.cs` | String decryption |
+| `src/Leftovers.cs` | Evaluation notice and injected runtime |
 | `src/NameHints.cs` | Clues to original names |
 | `src/Renamer.cs` | Applies names, restores properties and events |
 | `src/DotfuscatorMap.cs` | Reads `Map.xml` |

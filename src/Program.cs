@@ -87,6 +87,9 @@ int Run() {
         module.Assembly?.CustomAttributes.Remove(marker);
         if (module.Find("DotfuscatorAttribute", false) is { } type) module.Types.Remove(type);
     }
+    if (Leftovers.RestoreTitle(module)) Console.WriteLine("Removed the evaluation notice from the assembly title");
+
+    if (Leftovers.Remove(module) is > 0 and var leftovers) Console.WriteLine($"Removed {leftovers} unused type(s) of the Dotfuscator runtime");
 
     if (rename) {
         if (module.Kind is ModuleKind.Dll or ModuleKind.NetModule)

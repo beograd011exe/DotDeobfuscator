@@ -1,7 +1,10 @@
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 
-/// <summary>Inlines Dotfuscator encrypted strings: ldstr cipher; key; call string D(string, int).</summary>
+/// <summary>
+/// Inlines Dotfuscator encrypted strings: ldstr cipher; key; call string D(string, int).
+/// Version 7 adds a third argument, a random string that D ignores.
+/// </summary>
 static class Strings {
     public static (int Decrypters, int Decrypted) Decrypt(ModuleDef module, List<MethodDef> bodies) {
         var magics = new Dictionary<MethodDef, int>();
@@ -15,11 +18,19 @@ static class Strings {
             for (int i = 0; i < code.Count; i++) {
                 if (code[i].OpCode.Code != Code.Call || code[i].Operand is not IMethod callee
                     || callee.ResolveMethodDef() is not { } def || !magics.TryGetValue(def, out int magic)) continue;
-                if (i < 2 || code[i - 2].OpCode.Code != Code.Ldstr || Constant(m.Body, code[i - 1]) is not { } key) { missed++; continue; }
-                code[i - 2].Operand = Decode((string)code[i - 2].Operand, magic + key);
-                foreach (var dead in new[] { code[i - 1], code[i] }) { dead.OpCode = OpCodes.Nop; dead.Operand = null; }
+                int args = def.MethodSig.Params.Count, first = i - args;
+                if (first < 0 || code[first].OpCode.Code != Code.Ldstr || Constant(m.Body, code[first + 1]) is not { } key
+                    || args == 3 && !code[i - 1].IsLdloc() && code[i - 1].OpCode.Code is not (Code.Ldstr or Code.Ldnull)) { missed++; continue; }
+                code[first].Operand = Decode((string)code[first].Operand, magic + key);
+                for (int k = first + 1; k <= i; k++) { code[k].OpCode = OpCodes.Nop; code[k].Operand = null; }
                 done++;
             }
+        }
+        // Once nothing calls a decrypter any more it is just noise.
+        var used = bodies.SelectMany(m => m.Body.Instructions).Select(i => (i.Operand as IMethod)?.ResolveMethodDef()).OfType<MethodDef>().ToHashSet();
+        foreach (var d in magics.Keys.Where(d => !used.Contains(d))) {
+            d.DeclaringType.Methods.Remove(d);
+            bodies.Remove(d);
         }
         if (missed > 0) Console.Error.WriteLine($"warning: {missed} encrypted string call(s) had an unexpected shape and were left alone");
         return (magics.Count, done);
@@ -40,8 +51,10 @@ static class Strings {
 
     /// <summary>The seed is arg1 plus constants, computed right after arg0.ToCharArray().</summary>
     static int? Magic(MethodDef m) {
-        if (!m.IsStatic || m.MethodSig.ToString() != "System.String (System.String,System.Int32)") return null;
+        if (!m.IsStatic || m.MethodSig.ToString() is not ("System.String (System.String,System.Int32)"
+            or "System.String (System.String,System.Int32,System.String)")) return null;
         var code = m.Body.Instructions;
+        if (code.Any(i => (i.IsLdarg() || i.OpCode.Code is Code.Ldarga or Code.Ldarga_S) && i.GetParameterIndex() == 2)) return null;
         bool Calls(string name) => code.Any(i => i.Operand is IMethod c && c.DeclaringType.FullName == "System.String" && c.Name == name);
         if (!Calls("ToCharArray") || !Calls("Intern")) return null;
 
@@ -51,7 +64,7 @@ static class Strings {
         for (; p < code.Count && !code[p].IsStloc(); p++) {
             if (code[p].IsLdcI4()) sum = unchecked(sum + code[p].GetLdcI4Value());
             else if (code[p].IsLdarg() && code[p].GetParameterIndex() == 1) args++;
-            else if (code[p].OpCode.Code != Code.Add) return null;
+            else if (code[p].OpCode.Code is not (Code.Add or Code.Conv_I or Code.Conv_I4 or Code.Nop)) return null; // only the low byte of the sum matters
         }
         return args == 1 ? sum : null;
     }

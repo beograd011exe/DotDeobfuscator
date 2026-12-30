@@ -1,5 +1,8 @@
 // verify <original> <output of --no-rename>
 // verify --wrap <input> <output>: adds the constant wrapping and opaque predicates of Dotfuscator 4.31, to test against
+// verify --wrap7 <input> <output>: the same in the style of Dotfuscator 7
+// Encrypted strings are decrypted in the original first, so a wrongly inlined string shows up as a difference.
+// Decrypters and the Dotfuscator runtime may be missing from the cleaned version, anything else may not.
 // Walks both versions of every method in lockstep. Switch-state locals are tracked as constants, unknown branches fork,
 // and each instruction with an effect must match in opcode, operand, symbolic inputs and enclosing exception blocks.
 // Symbols are constants, "A1" (argument load), "V1" (local load) or null (anything computed).
@@ -9,9 +12,9 @@ using dnlib.DotNet.Emit;
 using Op = dnlib.DotNet.Emit.Code;
 
 const int Limit = 200_000;
-if (args[0] == "--wrap") { Wrap(args[1], args[2]); return 0; }
-var a = Methods(args[0]);
-var b = Methods(args[1]);
+if (args[0] is "--wrap" or "--wrap7") { Wrap(args[1], args[2], args[0] == "--wrap7"); return 0; }
+var a = Methods(args[0], true);
+var b = Methods(args[1], false);
 var problems = new ConcurrentBag<string>();
 int same = 0, capped = 0;
 Parallel.ForEach(a, pair => {
@@ -29,16 +32,19 @@ foreach (var p in problems.Take(15)) Console.WriteLine(p);
 Console.WriteLine($"{a.Count} methods: {same} equivalent, {problems.Count} different, {capped} undecided (state limit)");
 return problems.IsEmpty && capped == 0 ? 0 : 1;
 
-static void Wrap(string from, string to) {
+static void Wrap(string from, string to, bool v7) {
     var module = ModuleDefMD.Load(File.ReadAllBytes(from));
     foreach (var body in module.GetTypes().SelectMany(t => t.Methods).Where(m => m.HasBody).Select(m => m.Body)) {
         body.SimplifyBranches();
         var code = body.Instructions;
-        var v = body.Variables.Add(new Local(module.CorLibTypes.Int32));
+        var v = body.Variables.Add(new Local(v7 ? module.CorLibTypes.Int16 : module.CorLibTypes.Int32));
         body.InitLocals = true;
-        IEnumerable<Instruction> Through() => [Instruction.Create(OpCodes.Stloc, v), Instruction.Create(OpCodes.Ldloca, v), Instruction.Create(OpCodes.Ldind_I4)];
+        // 7.x: junk in the high half and arithmetic without effect around an int16, all of it sprinkled with nops
+        IEnumerable<Instruction> Through() => v7 ? [Instruction.CreateLdcI4(1234 << 16), Instruction.Create(OpCodes.Add), Instruction.CreateLdcI4(1), Instruction.Create(OpCodes.Div),
+            Instruction.Create(OpCodes.Nop), Instruction.Create(OpCodes.Stloc, v), Instruction.Create(OpCodes.Nop), Instruction.Create(OpCodes.Ldloca, v),
+            Instruction.Create(OpCodes.Nop), Instruction.Create(OpCodes.Ldind_I2), Instruction.Create(OpCodes.Conv_I2)] : [Instruction.Create(OpCodes.Stloc, v), Instruction.Create(OpCodes.Ldloca, v), Instruction.Create(OpCodes.Ldind_I4)];
         for (int i = code.Count - 1; i >= 0; i--)
-            if (code[i].IsLdcI4()) foreach (var x in Through().Reverse()) code.Insert(i + 1, x);
+            if (code[i].IsLdcI4() && (!v7 || code[i].GetLdcI4Value() is >= short.MinValue and <= short.MaxValue)) foreach (var x in Through().Reverse()) code.Insert(i + 1, x);
         // switch (N == N), then if (true)
         var first = code[0];
         Instruction[] junk = [Instruction.CreateLdcI4(-22517), .. Through(), Instruction.CreateLdcI4(-22517), .. Through(), Instruction.Create(OpCodes.Ceq),
@@ -49,9 +55,15 @@ static void Wrap(string from, string to) {
     module.Write(to);
 }
 
-static Dictionary<string, MethodDef> Methods(string path) {
+static Dictionary<string, MethodDef> Methods(string path, bool obfuscated) {
     var all = new Dictionary<string, MethodDef>();
-    foreach (var t in ModuleDefMD.Load(File.ReadAllBytes(path)).GetTypes().Where(t => t.FullName != "DotfuscatorAttribute"))
+    var module = ModuleDefMD.Load(File.ReadAllBytes(path));
+    var bodies = module.GetTypes().SelectMany(t => t.Methods).Where(m => m.HasBody).ToList();
+    if (obfuscated) {
+        Strings.Decrypt(module, bodies);
+        Leftovers.Remove(module);
+    }
+    foreach (var t in module.GetTypes().Where(t => t.FullName != "DotfuscatorAttribute"))
         for (int i = 0; i < t.Methods.Count; i++)
             if (t.Methods[i].HasBody) all[$"{t.FullName} #{i} {t.Methods[i].Name}"] = t.Methods[i];
     return all;
@@ -114,16 +126,21 @@ sealed class Side {
         Body = m.Body;
         Body.SimplifyBranches();
         Code = Body.Instructions;
+        // Nops nothing jumps to only get in the way of looking at neighbours.
+        var entered = Code.SelectMany(x => x.Operand switch { Instruction t => [t], IList<Instruction> ts => ts, _ => Enumerable.Empty<Instruction>() })
+            .Concat(Body.ExceptionHandlers.SelectMany(h => new[] { h.TryStart, h.TryEnd, h.FilterStart, h.HandlerStart, h.HandlerEnd })).ToHashSet();
+        for (int i = Code.Count - 1; i >= 0; i--) if (Code[i].OpCode.Code == Op.Nop && !entered.Contains(Code[i])) Code.RemoveAt(i);
         // Reading an int through its address is just reading it.
         var wrapped = new HashSet<int>();
         for (int i = 1; i < Code.Count; i++) {
-            if (Code[i].OpCode.Code != Op.Ldind_I4 || Code[i - 1].OpCode.Code is not (Op.Ldloca or Op.Ldloca_S)) continue;
+            if (Code[i].OpCode.Code is not (Op.Ldind_I4 or Op.Ldind_I2) || Code[i - 1].OpCode.Code is not (Op.Ldloca or Op.Ldloca_S)) continue;
             var v = Code[i - 1].GetLocal(Body.Variables);
-            if (v.Type.ElementType != ElementType.I4) continue;
+            if (v.Type.ElementType != (Code[i].OpCode.Code == Op.Ldind_I4 ? ElementType.I4 : ElementType.I2)) continue;
             Code[i - 1].OpCode = OpCodes.Ldloc;
             Code[i].OpCode = OpCodes.Nop;
             wrapped.Add(v.Index);
         }
+        for (int i = Code.Count - 1; i >= 0; i--) if (Code[i].OpCode.Code == Op.Nop && !entered.Contains(Code[i])) Code.RemoveAt(i);
         tracked.UnionWith(wrapped);
         Locals = Body.Variables.Count;
         returnsValue = m.MethodSig.RetType.ElementType != ElementType.Void;
@@ -189,9 +206,17 @@ sealed class Side {
         return result;
     }
 
-    bool Literal(int p) => p >= 0 && (Code[p].IsLdcI4() || Code[p].OpCode.Code is Op.Conv_I4 or Op.Conv_Ovf_I4 or Op.Nop && Literal(p - 1)
+    bool Literal(int p) => LiteralStart(p) >= 0;
+
+    /// <summary>Where the literal ending at p starts, -1 if it is not one. Arithmetic on literals is still literal.</summary>
+    int LiteralStart(int p) {
+        if (p < 0) return -1;
+        if (Code[p].IsLdcI4()) return p;
+        if (Code[p].OpCode.Code is Op.Conv_I4 or Op.Conv_Ovf_I4 or Op.Conv_I2 or Op.Conv_I or Op.Nop) return LiteralStart(p - 1);
+        if (Code[p].OpCode.Code is Op.Add or Op.Sub or Op.Mul or Op.Div) return LiteralStart(p - 1) is >= 0 and var right ? LiteralStart(right - 1) : -1;
         // "N; stloc v; ldloc v" is still the literal N
-        || p > 1 && Code[p].IsLdloc() && Code[p - 1].IsStloc() && Code[p].GetLocal(Body.Variables) == Code[p - 1].GetLocal(Body.Variables) && Literal(p - 2));
+        return p > 1 && Code[p].IsLdloc() && Code[p - 1].IsStloc() && Code[p].GetLocal(Body.Variables) == Code[p - 1].GetLocal(Body.Variables) ? LiteralStart(p - 2) : -1;
+    }
 
     static int? Const(string? s) => int.TryParse(s, out int n) ? n : null;
 
@@ -210,9 +235,15 @@ sealed class Side {
             else if (i.IsLdloc()) stack.Push(locals[i.GetLocal(Body.Variables).Index] ?? Text(i));
             // Literals only: following computed values would unroll counting loops.
             else if (i.IsStloc() && Const(top) != null && Literal(pc - 1) && tracked.Contains(i.GetLocal(Body.Variables).Index))
-                locals[i.GetLocal(Body.Variables).Index] = stack.Pop();
+                locals[i.GetLocal(Body.Variables).Index] = i.GetLocal(Body.Variables).Type.ElementType == ElementType.I2
+                    ? ((short)Const(stack.Pop())!.Value).ToString() : stack.Pop();
             else if (i.IsStloc() && top != null && dead.Contains(i.GetLocal(Body.Variables).Index)) stack.Pop();
             else if (c == Op.Nop) { }
+            // The unused key argument of 7.x string decryption.
+            else if (c == Op.Ldstr && Code[pc + 1].IsStloc() && dead.Contains(Code[pc + 1].GetLocal(Body.Variables).Index)) next = pc + 2;
+            else if (Const(top) is { } wide && Narrow(c, wide) is { } narrow) { stack.Pop(); stack.Push(narrow.ToString()); }
+            else if (c == Op.Conv_I && Const(top) != null && Code[pc + 1].IsStloc()
+                && Code[pc + 1].GetLocal(Body.Variables).Type.ElementType == ElementType.I4) { }
             else if ((c == Op.Conv_I4 || c == Op.Conv_Ovf_I4) && Const(top) != null) { }
             else if (c == Op.Pop && top != null) stack.Pop();
             else if (c == Op.Br) next = At[(Instruction)i.Operand];
@@ -245,8 +276,13 @@ sealed class Side {
         Op.Bge => l >= r ? 1 : 0,
         Op.Ble => l <= r ? 1 : 0,
         Op.Add => unchecked(l + r), Op.Sub => unchecked(l - r), Op.Mul => unchecked(l * r),
+        Op.Div when r != 0 && !(l == int.MinValue && r == -1) => l / r,
         Op.Xor => l ^ r, Op.And => l & r, Op.Or => l | r,
         _ => null,
+    };
+
+    static int? Narrow(Op c, int x) => c switch {
+        Op.Conv_I1 => (sbyte)x, Op.Conv_U1 => (byte)x, Op.Conv_I2 => (short)x, Op.Conv_U2 => (ushort)x, _ => null,
     };
 
     public List<State> Step(State s) {

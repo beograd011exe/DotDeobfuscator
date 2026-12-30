@@ -57,6 +57,26 @@ static class e {
         }
     }
 }
+// Dotfuscator 7: a third, unused key argument, and the names of the evaluation edition.
+static class eval_a {
+    public static string eval_b(string A_0, int A_1, string A_2) {
+        char[] array = A_0.ToCharArray();
+        int num = (int)(2086002867 + A_1 + (nint)6 + (nint)46);
+        for (int i = 0; i < array.Length; i++) {
+            char ch = array[i];
+            byte lo = (byte)((ch & 0xFF) ^ num++);
+            byte hi = (byte)((ch >> 8) ^ num++);
+            array[i] = (char)((lo << 8) | hi);
+        }
+        return string.Intern(new string(array));
+    }
+    public static void eval_c() {
+        int num = 14;
+        string text = "1XR6YQKNJQF66L17";
+        Console.WriteLine(eval_b("\u82f5\u90f7\u88f9\u99fb\u9bfd", num, text));
+        Console.WriteLine(eval_b("\u97f5\u8af7\u9df9\u89fb\u93fd\u65ff\u6c01\u7003\u7505\u2807\u7408", num, text));
+    }
+}
 class Button { public string Name { get; set; } public event EventHandler Click; public void Press() => Click?.Invoke(this, EventArgs.Empty); }
 class f {
     Button a = new Button();
@@ -74,6 +94,7 @@ class f {
 static class Program {
     static void Main() {
         Console.WriteLine(e.b("\ucaad\ud5af\ud1b1\uc6b3\ucfb5\uc8b7\uceb9\ud9bb\udabd\ue0bf\uaac1\u2dc3\uaac5\ua4c7\ua5c9", 5));
+        eval_a.eval_c();
         ia x = new c();
         Console.WriteLine(x.a(1) + new b().a(2) + new b().a("s"));
         Console.WriteLine(new d<string>().b("generic") + new d<int>().b(4));

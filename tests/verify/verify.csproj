@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Strings.cs;../../src/Leftovers.cs" />
     <PackageReference Include="dnlib" Version="4.5.0" />
   </ItemGroup>
 </Project>

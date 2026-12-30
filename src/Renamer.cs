@@ -6,7 +6,8 @@ using dnlib.DotNet;
 /// overloads as it can, with unique names, using clues left in the code where there are any (see NameHints).
 /// </summary>
 static partial class Renamer {
-    [GeneratedRegex("^[a-z][a-z0-9]{0,2}$")] private static partial Regex Short();
+    /// <summary>The evaluation edition of Dotfuscator 7 puts eval_ in front of its names.</summary>
+    [GeneratedRegex("^(eval_)?[a-z][a-z0-9]{0,2}$")] private static partial Regex Short();
 
     public static List<string> Rename(ModuleDef module, DotfuscatorMap? original) {
         var types = module.GetTypes().Where(t => !t.IsGlobalModuleType).ToList();
@@ -35,17 +36,21 @@ static partial class Renamer {
         // C# methods are not named like this, but fields can be ("id"). Dotfuscator counts a..z, a0..zz, so a field
         // name far beyond the number of members was never handed out by it.
         bool Obfuscated(IMemberDef d) => !plan.ContainsKey(d) && Short().IsMatch(d.Name)
-            && (d is MethodDef || Ordinal(d.Name) <= 26 + 2 * shortNames[d.DeclaringType]);
+            && (d is MethodDef || d.Name.StartsWith("eval_") || Ordinal(d.Name) <= 26 + 2 * shortNames[d.DeclaringType]);
         bool Free(MethodDef m) => Obfuscated(m) && !m.IsVirtual && !m.IsRuntimeSpecialName && !m.IsPinvokeImpl;
 
         if (original == null) {
+            if (module.EntryPoint is { } main && Free(main)) Set(main, "Main", "entry point");
             foreach (var (f, name) in NameHints.DesignerNames(methods)) {
                 if (f.Name == name) plan[f] = (name, "unchanged");
                 else if (Obfuscated(f)) Set(f, name, "designer");
             }
             foreach (var t in types) {
+                NameAccessors(t);
                 RestoreEvents(t);
                 RestoreProperties(t);
+                var containers = t.Fields.Where(f => f.FieldType.FullName == "System.ComponentModel.IContainer").ToList();
+                if (containers.Count == 1 && Obfuscated(containers[0]) && NameHints.InitializeComponent(t) != null) Set(containers[0], "components", "designer");
             }
         }
         foreach (var f in types.SelectMany(t => t.Fields).Where(Obfuscated))
@@ -112,12 +117,25 @@ static partial class Renamer {
                 int tick = t.Name.String.IndexOf('`');
                 string arity = tick < 0 ? "" : t.Name.String[tick..];
                 if (logged.GetValueOrDefault(t) is { } said && taken.Add(said)) { plan[t] = (said + arity, "log message"); continue; }
+                if (original == null && t == module.EntryPoint?.DeclaringType && taken.Add("Program")) { plan[t] = ("Program" + arity, "entry point"); continue; }
                 string kind = t.IsInterface ? "Interface" : t.IsEnum ? "Enum" : t.IsDelegate ? "Delegate" : t.IsValueType ? "Struct"
                     : t.BaseType is { } b && b.FullName != "System.Object" && !Short().IsMatch(BareName(b)) ? Identifier(BareName(b))
                     : t.IsNested && NameHints.Generated(t) ? "Closure" : "Class";
                 string name;
                 do name = $"{kind}_{counters[kind] = counters.GetValueOrDefault(kind) + 1}"; while (!taken.Add(name));
                 plan[t] = (name + arity, "-");
+            }
+        }
+
+        // Where property and event metadata survived, it still names the accessors.
+        void NameAccessors(TypeDef t) {
+            foreach (var p in t.Properties) {
+                foreach (var get in p.GetMethods.Where(Free)) Set(get, "get_" + p.Name, "property");
+                foreach (var set in p.SetMethods.Where(Free)) Set(set, "set_" + p.Name, "property");
+            }
+            foreach (var e in t.Events) {
+                if (e.AddMethod is { } add && Free(add)) Set(add, "add_" + e.Name, "event");
+                if (e.RemoveMethod is { } remove && Free(remove)) Set(remove, "remove_" + e.Name, "event");
             }
         }
 
@@ -177,7 +195,7 @@ static partial class Renamer {
     static int Ordinal(string s) => s.Skip(1).Aggregate(s[0] - 'a', (v, c) => (v + 1) * 36 + (char.IsDigit(c) ? c - '0' : c - 'a' + 10));
 
     static string UpperFirst(string s) => char.ToUpperInvariant(s[0]) + s[1..];
-    static string LowerFirst(string s) => char.ToLowerInvariant(s[0]) + s[1..];
+    static string LowerFirst(string s) => s == "Default" ? "defaultInstance" : char.ToLowerInvariant(s[0]) + s[1..]; // as in Settings.Default
 
     /// <summary>Types related to a non-framework external type, whose virtual names we cannot see and must not break.</summary>
     static HashSet<TypeDef> ExternalHierarchies(List<TypeDef> types) {
